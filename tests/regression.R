@@ -62,3 +62,4 @@ check(!puga_ticker_count_allowed(sprintf("X%d",1:7301)),"7301 tickers rejected a
 
 check(puga_job_timeout_ms==21600000L,"analysis timeout is six hours")
 source("tests/analysis_recovery.R")
+source("tests/extremos.R")
