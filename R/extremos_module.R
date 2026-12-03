@@ -35,10 +35,10 @@ ext_modo_info <- function(modo) {
 
 ext_btn_label <- function(modo) {
   if (identical(modo, "max")) {
-    tagList(icon("arrow-trend-up"), tags$b(" Buscar zonas altas y máximos"),
+    tagList(icon("arrow-trend-up"), tags$b(" Buscar empresas en MÁXIMOS locales"),
       tags$br(), tags$small("QMax histórico y giros bajistas confirmados"))
   } else {
-    tagList(icon("arrow-trend-down"), tags$b(" Buscar zonas bajas y mínimos"),
+    tagList(icon("arrow-trend-down"), tags$b(" Buscar empresas en MÍNIMOS locales"),
       tags$br(), tags$small("QMin histórico y rebotes confirmados"))
   }
 }
