@@ -14,7 +14,7 @@
 ext_modo_info <- function(modo) {
   if (identical(modo, "max")) {
     list(
-      titulo = "Empresas en MÁXIMOS locales",
+      titulo = "Empresas en zona estadística alta",
       Q = "QMax", ref = "Último Mínimo", fref = "Fecha Últ. Mín.",
       mov = "Subida Actual", media = "Media Subidas", n = "# Subidas",
       nivel = "Nivel Superado", cond = "por encima de su",
@@ -23,7 +23,7 @@ ext_modo_info <- function(modo) {
     )
   } else {
     list(
-      titulo = "Empresas en MÍNIMOS locales",
+      titulo = "Empresas en zona estadística baja",
       Q = "QMin", ref = "Último Máximo", fref = "Fecha Últ. Máx.",
       mov = "Caída Actual", media = "Media Caídas", n = "# Caídas",
       nivel = "Nivel Perforado", cond = "por debajo de su",
@@ -36,11 +36,26 @@ ext_modo_info <- function(modo) {
 ext_btn_label <- function(modo) {
   if (identical(modo, "max")) {
     tagList(icon("arrow-trend-up"), tags$b(" Buscar empresas en MÁXIMOS locales"),
-      tags$br(), tags$small("Subieron más que su QMax · posible techo"))
+      tags$br(), tags$small("QMax histórico y giros bajistas confirmados"))
   } else {
     tagList(icon("arrow-trend-down"), tags$b(" Buscar empresas en MÍNIMOS locales"),
-      tags$br(), tags$small("Cayeron más que su QMin · posible rebote"))
+      tags$br(), tags$small("QMin histórico y rebotes confirmados"))
   }
+}
+
+ext_turn_display <- function(d) {
+  data.frame(
+    Giro = ifelse(d$type == "min", "Mínimo local", "Máximo local"),
+    `Fecha del extremo` = format(d$date, "%Y-%m-%d"),
+    `Precio del extremo` = round(d$price, 2),
+    `Fecha de confirmación` = format(d$confirm_date, "%Y-%m-%d"),
+    `Cierre de confirmación` = round(d$confirm_price, 2),
+    `Tramo previo` = d$ret,
+    `Cuantil local` = d$quantile,
+    `Superó el cuantil` = ifelse(is.na(d$qualified), "Historial insuficiente",
+      ifelse(d$qualified, "Sí", "No")),
+    check.names = FALSE
+  )
 }
 
 extremos_ui <- function(id) {
@@ -52,9 +67,8 @@ extremos_ui <- function(id) {
       h4("Screener de Extremos Locales"),
       p(
         class = "text-muted", style = "margin-bottom:12px;",
-        "Compara el movimiento actual de cada empresa contra sus propios movimientos históricos entre extremos locales. ",
-        HTML("<b style='color:#ff6b6b;'>Mínimos:</b> la caída desde su último máximo ya supera a la mayoría de sus caídas (posible rebote). "),
-        HTML("<b style='color:#2ecc71;'>Máximos:</b> la subida desde su último mínimo ya supera a la mayoría de sus subidas (posible techo).")
+        "Las zonas QMin y QMax comparan el movimiento actual con los ciclos históricos de la empresa. ",
+        "Un giro local se confirma cuando el cierre revierte desde el extremo en el porcentaje elegido."
       ),
       fluidRow(
         column(8, textInput(ns("add_input"), "Agregar tickers (separados por coma o espacio)",
@@ -75,7 +89,7 @@ extremos_ui <- function(id) {
           choices = c("80 (más resultados)" = 80, "85" = 85, "90 (recomendado)" = 90, "95" = 95, "99 (solo casos extremos)" = 99),
           selected = 90
         )),
-        column(3, selectInput(ns("umbral"), "Sensibilidad de extremos (zigzag)",
+        column(3, selectInput(ns("umbral"), "Reversión de los ciclos históricos",
           choices = c("15% (más extremos)" = 0.15, "20% (recomendado)" = 0.20, "25%" = 0.25, "30% (solo grandes ciclos)" = 0.30),
           selected = 0.20
         )),
@@ -85,6 +99,9 @@ extremos_ui <- function(id) {
           selected = 12
         ))
       ),
+      selectInput(ns("local_reversal"), "Reversión para confirmar el giro local",
+        choices = c("2%" = 0.02, "3%" = 0.03, "5%" = 0.05, "8%" = 0.08),
+        selected = EXT_LOCAL_REVERSAL),
       fluidRow(
         column(6, actionButton(ns("run_min"), ext_btn_label("min"),
           class = "btn btn-danger w-100 mb-2", style = "padding:10px 6px; line-height:1.25;")),
@@ -104,6 +121,10 @@ extremos_ui <- function(id) {
       checkboxInput(ns("ver_todos"), "Mostrar todas las empresas analizadas (no solo las que cumplen)", value = FALSE),
       DTOutput(ns("cand_tbl"))
     ),
+    div(class = "card p-3 mb-4",
+      uiOutput(ns("recent_title")),
+      DTOutput(ns("recent_tbl"))
+    ),
     div(
       class = "card p-3 mb-4",
       fluidRow(
@@ -113,6 +134,11 @@ extremos_ui <- function(id) {
       plotlyOutput(ns("ret_plot"), height = "460px"),
       br(),
       plotlyOutput(ns("price_plot"), height = "420px"),
+      br(),
+      h5("Historial de giros locales"),
+      uiOutput(ns("pending_turn")),
+      p(class = "text-muted", "La fecha del extremo es retrospectiva. La confirmación indica la primera sesión cuyo cierre validó el giro. El cuantil local usa solo tramos ya confirmados antes de esa fecha."),
+      DTOutput(ns("turns_tbl")),
       br(),
       h5("Métricas actuales"),
       DTOutput(ns("metrics_tbl"))
@@ -184,14 +210,14 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
     # Preferimos mirai (proceso efímero propio): no depende del plan global de
     # `future`, que el análisis institucional puede dejar en "sequential" y
     # entonces bloquearía la sesión (sin refrescar la barra de avance).
-    ext_worker_job <- function(app_dir, ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo) {
+    ext_worker_job <- function(app_dir, ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo, local_reversal) {
       setwd(app_dir)
       suppressWarnings(suppressMessages(library(quantmod)))
       source(file.path(app_dir, "R", "extremos_core.R"), local = TRUE)
       ext_run_screener(
         ticks,
         umbral = umbral, q_sel = q_sel, min_caidas = min_caidas,
-        max_age_hours = cache_h, modo = modo,
+        max_age_hours = cache_h, modo = modo, local_reversal = local_reversal,
         progress_cb = function(k, n, tk) {
           try(writeLines(sprintf("%d|%d|%s", k, n, tk), prog_file), silent = TRUE)
         }
@@ -213,19 +239,20 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
     message("[EXT] Worker en segundo plano: ", if (use_mirai) "mirai (proceso propio)" else "future")
 
     ext_task <- tryCatch(
-      shiny::ExtendedTask$new(function(ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo) {
+      shiny::ExtendedTask$new(function(ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo, local_reversal) {
         app_dir <- normalizePath(getwd())
         if (use_mirai) {
           m <- mirai::mirai(
-            job(app_dir, ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo),
+            job(app_dir, ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo, local_reversal),
             job = ext_worker_job, app_dir = app_dir, ticks = ticks, umbral = umbral,
-            q_sel = q_sel, min_caidas = min_caidas, cache_h = cache_h, prog_file = prog_file, modo = modo, .timeout = puga_job_timeout_ms
+            q_sel = q_sel, min_caidas = min_caidas, cache_h = cache_h, prog_file = prog_file,
+            modo = modo, local_reversal = local_reversal, .timeout = puga_job_timeout_ms
           )
           ext_current_job <<- m
           promises::as.promise(m)
         } else {
           promises::future_promise(
-            ext_worker_job(app_dir, ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo),
+            ext_worker_job(app_dir, ticks, umbral, q_sel, min_caidas, cache_h, prog_file, modo, local_reversal),
             seed = TRUE
           )
         }
@@ -245,7 +272,8 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
         umbral = as.numeric(input$umbral),
         q_sel = as.integer(input$q_sel),
         min_caidas = max(2L, as.integer(input$min_caidas %||% 5)),
-        cache_h = as.numeric(input$cache_h)
+        cache_h = as.numeric(input$cache_h),
+        local_reversal = as.numeric(input$local_reversal %||% EXT_LOCAL_REVERSAL)
       )
     })
 
@@ -253,7 +281,7 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
       rv$result <- res
       rv$running <- FALSE
       ext_release()
-      if (is.null(res) || is.null(res$todos) || nrow(res$todos) == 0) {
+      if (is.null(res) || (!nrow(res$todos) && !length(res$local))) {
         rv$status <- "error"
         rv$msg <- if (!is.null(res) && length(res$fallidos)) {
           sprintf("No se pudieron obtener datos de ningún ticker (%s). Verifica que los símbolos existan en Yahoo Finance.",
@@ -263,14 +291,12 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
         }
         showNotification(rv$msg, type = "error", duration = 10)
       } else {
-        mi <- ext_modo_info(res$params$modo)
         rv$status <- "ok"
         seg <- if (!is.null(rv$started)) round(as.numeric(difftime(Sys.time(), rv$started, units = "secs"))) else NA
         rv$msg <- sprintf(
-          "Proceso concluido con éxito (búsqueda de %s). %d empresas analizadas, %d cumplen la condición%s%s.",
-          sub("Empresas en ", "", mi$titulo),
-          nrow(res$todos), nrow(res$candidatos),
-          if (length(res$fallidos)) sprintf(", %d sin datos suficientes (%s)", length(res$fallidos), paste(head(res$fallidos, 15), collapse = ", ")) else "",
+          "Análisis completo. %d en zona estadística, %d con giro reciente%s%s.",
+          nrow(res$candidatos), NROW(res$recent),
+          if (length(res$fallidos)) sprintf(", %d sin historial suficiente para los ciclos amplios", length(res$fallidos)) else "",
           if (!is.na(seg)) sprintf(" · Tiempo: %d s", seg) else ""
         )
         showNotification("Proceso concluido con éxito.", type = "message", duration = 6)
@@ -326,7 +352,7 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
 
       if (!is.null(ext_task)) {
         ok <- tryCatch({
-          ext_task$invoke(ticks, p$umbral, p$q_sel, p$min_caidas, p$cache_h, rv$prog_file, modo)
+          ext_task$invoke(ticks, p$umbral, p$q_sel, p$min_caidas, p$cache_h, rv$prog_file, modo, p$local_reversal)
           TRUE
         }, error = function(e) {
           message("[EXT] invoke() falló: ", e$message)
@@ -470,10 +496,34 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
         formatStyle("Ticker", fontWeight = "bold")
     })
 
+    output$recent_title <- renderUI({
+      req(rv$result)
+      h4(sprintf("Giros confirmados en las últimas %d sesiones · reversión de %g%%",
+        EXT_RECENT_SESSIONS, 100 * rv$result$params$local_reversal))
+    })
+
+    reciente <- reactive({
+      req(rv$result)
+      r <- rv$result$recent
+      if (is.null(r)) return(NULL)
+      r[order(r$sessions_since, r$Ticker), , drop = FALSE]
+    })
+
+    output$recent_tbl <- renderDT({
+      r <- reciente()
+      if (!NROW(r)) return(datatable(data.frame(Mensaje = "Sin confirmaciones recientes en esta dirección."),
+        rownames = FALSE, options = list(dom = "t")))
+      show <- cbind(Ticker = r$Ticker, ext_turn_display(r),
+        `Última sesión disponible` = format(r$date_now, "%Y-%m-%d"))
+      datatable(show, rownames = FALSE, selection = "single",
+        options = list(scrollX = TRUE, pageLength = 10, order = list())) %>%
+        formatPercentage(c("Tramo previo", "Cuantil local"), 1)
+    })
+
     # ---------------- Selector de detalle ----------------
     observeEvent(rv$result, {
       r <- rv$result
-      tks <- c(r$candidatos$Ticker, setdiff(r$todos$Ticker, r$candidatos$Ticker))
+      tks <- unique(c(r$recent$Ticker, r$candidatos$Ticker, r$todos$Ticker, names(r$local)))
       updateSelectInput(session, "det_ticker", choices = tks, selected = if (length(tks)) tks[1] else character(0))
     })
     observeEvent(input$cand_tbl_rows_selected, {
@@ -481,10 +531,45 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
       i <- input$cand_tbl_rows_selected
       if (length(i) && !is.null(df) && nrow(df) >= i) updateSelectInput(session, "det_ticker", selected = df$Ticker[i])
     })
+    observeEvent(input$recent_tbl_rows_selected, {
+      r <- reciente()
+      i <- input$recent_tbl_rows_selected
+      if (length(i) && NROW(r) >= i) updateSelectInput(session, "det_ticker", selected = r$Ticker[i])
+    })
 
     detalle <- reactive({
       req(rv$result, input$det_ticker)
       rv$result$details[[input$det_ticker]]
+    })
+
+    giros_detalle <- reactive({
+      req(rv$result, input$det_ticker)
+      r <- rv$result
+      ext_local_signals(r$local[[input$det_ticker]]$pivots, r$params$q_sel, r$params$min_caidas)
+    })
+
+    output$pending_turn <- renderUI({
+      req(rv$result, input$det_ticker)
+      r <- rv$result
+      piv <- r$local[[input$det_ticker]]$pivots
+      if (!NROW(piv)) return(NULL)
+      pending <- tail(piv, 1)
+      is_min <- pending$type == "min"
+      trigger <- pending$price * (1 + if (is_min) r$params$local_reversal else -r$params$local_reversal)
+      div(class = "alert alert-info",
+        sprintf("%s provisional al cierre del %s: %.2f. Se confirma con un cierre %s %.2f mientras ese extremo siga vigente.",
+          if (is_min) "Mínimo" else "Máximo", format(pending$date, "%Y-%m-%d"), pending$price,
+          if (is_min) "igual o superior a" else "igual o inferior a", trigger))
+    })
+
+    output$turns_tbl <- renderDT({
+      g <- giros_detalle()
+      if (!NROW(g)) return(datatable(data.frame(Mensaje = "Sin giros locales confirmados."),
+        rownames = FALSE, options = list(dom = "t")))
+      show <- ext_turn_display(g[order(g$confirm_date, decreasing = TRUE), ])
+      datatable(show, rownames = FALSE, selection = "none",
+        options = list(scrollX = TRUE, pageLength = 10, order = list())) %>%
+        formatPercentage(c("Tramo previo", "Cuantil local"), 1)
     })
 
     # ---------------- Gráfica: Rendimiento serie extremos locales ----------------
@@ -507,10 +592,12 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
         list("QMin 80", g("Quantil80", "Minimos"), "#6c7cff", "dash"),
         list("QMin 90", g("Quantil90", "Minimos"), "#c084fc", "dash"),
         list("QMin 99", g("Quantil99", "Minimos"), "#ffcc00", "dash"),
+        list("Mediana Min", g("Quantil50", "Minimos"), "#ff6b6b", "dashdot"),
         list("Media Min", g("Media", "Minimos"), "#ff6b6b", "dot"),
         list("QMax 80", g("Quantil80", "Maximos"), "#6c7cff", "dash"),
         list("QMax 90", g("Quantil90", "Maximos"), "#c084fc", "dash"),
         list("QMax 99", g("Quantil99", "Maximos"), "#ffcc00", "dash"),
+        list("Mediana Max", g("Quantil50", "Maximos"), "#2ecc71", "dashdot"),
         list("Media Max", g("Media", "Maximos"), "#2ecc71", "dot")
       )
 
@@ -528,7 +615,7 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
           hoverinfo = "text")
       for (nv in niveles) {
         p <- p %>% add_segments(x = x0, xend = x1, y = nv[[2]] * 100, yend = nv[[2]] * 100,
-          name = sprintf("%s (%.1f%%)", nv[[1]], nv[[2]] * 100),
+          name = sprintf("%s actual (%.1f%%)", nv[[1]], nv[[2]] * 100),
           line = list(color = nv[[3]], dash = nv[[4]], width = 1.2), hoverinfo = "name")
       }
       titulo <- if (modo == "max") {
@@ -561,7 +648,7 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
       desde <- max(min(px$date), min(d$last_max$date, d$last_min$date) - 365 * 2)
       pxs <- px[px$date >= desde, ]
       pivs <- piv[piv$date >= desde, ]
-      lv <- tb[tb$Concepto %in% c("Quantil80", "Quantil90", "Quantil99", "Media"), ]
+      lv <- tb[tb$Concepto %in% c("Quantil80", "Quantil90", "Quantil99", "Media", paste0("Quantil", q)), ]
       niveles <- if (modo == "max") lv$PreciosMaximos else lv$PreciosMinimos
       pref <- if (modo == "max") "QMax " else "QMin "
       cols <- c(Quantil80 = "#6c7cff", Quantil90 = "#c084fc", Quantil99 = "#ffcc00",
@@ -579,8 +666,23 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
         es_sel <- con == paste0("Quantil", q)
         p <- p %>% add_segments(x = ref$date, xend = d$date_now, y = niveles[i], yend = niveles[i],
           name = sprintf("Precio %s ($%.2f)", lab, niveles[i]),
-          line = list(color = cols[[con]], dash = if (es_sel) "solid" else "dash", width = if (es_sel) 2.5 else 1.2),
+          line = list(color = if (es_sel) "#31c7ff" else unname(cols[con]),
+            dash = if (es_sel) "solid" else "dash", width = if (es_sel) 2.5 else 1.2),
           hoverinfo = "name")
+      }
+      giros <- giros_detalle()
+      if (NROW(giros)) {
+        giros <- giros[giros$date >= desde & giros$type == modo, , drop = FALSE]
+        if (nrow(giros)) {
+          p <- p %>%
+            add_markers(data = giros, x = ~date, y = ~price, name = "Giro local · extremo retrospectivo",
+              marker = list(symbol = "circle-open", size = 8, color = "#31c7ff"),
+              hovertemplate = "Extremo %{x|%Y-%m-%d}<br>Cierre $%{y:.2f}<extra></extra>") %>%
+            add_markers(data = giros, x = ~confirm_date, y = ~confirm_price, name = "Confirmación disponible al cierre",
+              marker = list(symbol = "diamond", size = 8, color = "#31c7ff"),
+              text = ~format(date, "%Y-%m-%d"),
+              hovertemplate = "Confirmado %{x|%Y-%m-%d}<br>Cierre $%{y:.2f}<br>Extremo del %{text}<extra></extra>")
+        }
       }
       p %>% layout(
         title = list(text = sprintf("%s · Precio actual $%.2f · Último máximo $%.2f (%s) · Último mínimo $%.2f (%s) · Niveles %s desde el %s",
@@ -602,10 +704,10 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
       ord <- c(paste0("Quantil", c(40, 45)), "Media", paste0("Quantil", c(50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 99)))
       tb <- tb[match(ord, tb$Concepto), ]
       pos_min <- tb$PosicionActual                       # Precio − Precio Mínimo
-      pos_max <- tb$PrecioActual - tb$PreciosMaximos     # Precio − Precio Máximo
+      pos_max <- tb$PreciosMaximos - tb$PrecioActual
       if (modo == "max") {
         # Resistencia estadística más cercana por encima del precio
-        cercano <- if (any(pos_max <= 0)) which(pos_max == max(pos_max[pos_max <= 0]))[1] else NA_integer_
+        cercano <- if (any(pos_max >= 0)) which(pos_max == min(pos_max[pos_max >= 0]))[1] else NA_integer_
       } else {
         # Soporte estadístico más cercano por debajo del precio
         cercano <- if (any(pos_min >= 0)) which(pos_min == min(pos_min[pos_min >= 0]))[1] else NA_integer_
@@ -619,8 +721,8 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
         `Precio Actual` = round(tb$PrecioActual, 2),
         `Precios Minimos` = round(tb$PreciosMinimos, 2),
         `Precios Maximos` = round(tb$PreciosMaximos, 2),
-        `Posicion vs Minimo` = round(pos_min, 2),
-        `Posicion vs Maximo` = round(pos_max, 2),
+        `Precio − nivel mínimo` = round(pos_min, 2),
+        `Nivel máximo − precio` = round(pos_max, 2),
         .cercano = seq_len(nrow(tb)) == cercano,
         .sel = tb$Concepto == paste0("Quantil", q),
         check.names = FALSE
@@ -635,13 +737,13 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
           color = styleEqual(TRUE, "#00d4ff"))
       if (modo == "max") {
         dt %>%
-          formatStyle("Posicion vs Maximo", backgroundColor = styleInterval(0, c("transparent", "#7f1d1d"))) %>%
-          formatStyle("Posicion vs Maximo", ".cercano", backgroundColor = styleEqual(TRUE, "#3f9e3f")) %>%
+          formatStyle("Nivel máximo − precio", backgroundColor = styleInterval(0, c("#7f1d1d", "transparent"))) %>%
+          formatStyle("Nivel máximo − precio", ".cercano", backgroundColor = styleEqual(TRUE, "#3f9e3f")) %>%
           formatStyle("Precios Maximos", ".cercano", backgroundColor = styleEqual(TRUE, "#c0392b"))
       } else {
         dt %>%
-          formatStyle("Posicion vs Minimo", backgroundColor = styleInterval(0, c("#7f1d1d", "transparent"))) %>%
-          formatStyle("Posicion vs Minimo", ".cercano", backgroundColor = styleEqual(TRUE, "#3f9e3f")) %>%
+          formatStyle("Precio − nivel mínimo", backgroundColor = styleInterval(0, c("#7f1d1d", "transparent"))) %>%
+          formatStyle("Precio − nivel mínimo", ".cercano", backgroundColor = styleEqual(TRUE, "#3f9e3f")) %>%
           formatStyle("Precios Minimos", ".cercano", backgroundColor = styleEqual(TRUE, "#c0392b"))
       }
     })
@@ -672,6 +774,8 @@ extremos_server <- function(id, can_analyze = reactive(TRUE), user_reactive = re
           }
           add(sprintf("%s %s%d", if (modo_res() == "max") "Sobre" else "Bajo", mi$Q, r$params$q_sel), ren(r$candidatos))
           add("Todas", ren(r$todos))
+          add("Giros recientes", reciente())
+          add("Historial giros", giros_detalle())
           if (!is.null(input$det_ticker) && !is.null(r$details[[input$det_ticker]])) {
             add(paste0("Metricas_", substr(input$det_ticker, 1, 20)), r$details[[input$det_ticker]]$table)
           }

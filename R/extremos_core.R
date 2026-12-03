@@ -9,8 +9,7 @@
 #      - en cada mínimo: caída desde el máximo anterior (negativa)
 #      - en cada máximo: subida desde el mínimo anterior (positiva)
 # 3) Calcula cuantiles de esas caídas (QMin) y subidas (QMax).
-#      QMinP = caída que solo supera el (100-P)% de las caídas históricas
-#      QMaxP = subida que solo supera el (100-P)% de las subidas históricas
+#      QMinP y QMaxP usan el percentil P de las magnitudes en cada dirección.
 # 4) Proyecta niveles de precio:
 #      Precio Mínimo P = Precio Último Máximo × (1 + QMinP)
 #      Precio Máximo P = Precio Último Mínimo × (1 + QMaxP)
@@ -26,6 +25,8 @@
 # =========================================================
 
 EXT_QUANTILES <- c(40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 99)
+EXT_LOCAL_REVERSAL <- 0.03
+EXT_RECENT_SESSIONS <- 5L
 
 # Lista por defecto del módulo Extremos Locales (1301 tickers sin repetir):
 # acciones/ETFs de EE. UU. + emisoras y ETFs de la Bolsa Mexicana / SIC (.MX)
@@ -165,13 +166,28 @@ ext_default_tickers_text <- function() {
   file.path(dir, paste0(gsub("[^A-Za-z0-9._-]", "_", ticker), ".rds"))
 }
 
+ext_last_completed_day <- function(ticker, at = Sys.time()) {
+  mx <- grepl("\\.MX$", ticker, ignore.case = TRUE)
+  tz <- if (mx) "America/Mexico_City" else "America/New_York"
+  day <- as.Date(at, tz = tz)
+  # Deja margen al proveedor después del cierre regular de EE. UU. y México.
+  if (format(at, "%H%M", tz = tz) < "1615") day - 1 else day
+}
+
 ext_get_prices <- function(ticker, from = as.Date("1990-01-01"), max_age_hours = 12) {
   f <- .ext_cache_file(ticker)
-  if (file.exists(f)) {
-    age_h <- as.numeric(difftime(Sys.time(), file.info(f)$mtime, units = "hours"))
-    if (is.finite(age_h) && age_h <= max_age_hours) {
+  now <- Sys.time()
+  complete_day <- ext_last_completed_day(ticker, now)
+  if (max_age_hours > 0 && file.exists(f)) {
+    fetched <- file.info(f)$mtime
+    age_h <- as.numeric(difftime(now, fetched, units = "hours"))
+    if (is.finite(age_h) && age_h <= max_age_hours &&
+        ext_last_completed_day(ticker, fetched) == complete_day) {
       cached <- tryCatch(readRDS(f), error = function(e) NULL)
-      if (!is.null(cached) && nrow(cached) > 0) return(cached)
+      if (!is.null(cached) && nrow(cached) > 0) {
+        cached <- cached[cached$date >= from & cached$date <= complete_day, , drop = FALSE]
+        if (nrow(cached)) return(cached)
+      }
     }
   }
 
@@ -189,7 +205,7 @@ ext_get_prices <- function(ticker, from = as.Date("1990-01-01"), max_age_hours =
   # Cierre ajustado solo por splits (Yahoo "Close"), igual que en el resto de la app
   cl <- as.numeric(quantmod::Cl(xt))
   df <- data.frame(date = as.Date(zoo::index(xt)), close = cl)
-  df <- df[is.finite(df$close) & df$close > 0, , drop = FALSE]
+  df <- df[is.finite(df$close) & df$close > 0 & df$date <= complete_day, , drop = FALSE]
   if (nrow(df) == 0) return(NULL)
 
   try(saveRDS(df, f), silent = TRUE)
@@ -208,6 +224,7 @@ ext_zigzag <- function(dates, close, umbral = 0.20) {
 
   piv_idx <- integer(0)
   piv_type <- character(0)
+  conf_idx <- integer(0)
 
   # Fase inicial: esperar el primer movimiento >= umbral
   hi_i <- 1L
@@ -219,9 +236,11 @@ ext_zigzag <- function(dates, close, umbral = 0.20) {
     if (close[i] < close[lo_i]) lo_i <- i
     if (close[i] >= close[lo_i] * (1 + umbral) && lo_i < i) {
       piv_idx <- c(piv_idx, lo_i); piv_type <- c(piv_type, "min")
+      conf_idx <- c(conf_idx, i)
       trend <- 1L; ext_i <- i
     } else if (close[i] <= close[hi_i] * (1 - umbral) && hi_i < i) {
       piv_idx <- c(piv_idx, hi_i); piv_type <- c(piv_type, "max")
+      conf_idx <- c(conf_idx, i)
       trend <- -1L; ext_i <- i
     }
     i <- i + 1L
@@ -235,6 +254,7 @@ ext_zigzag <- function(dates, close, umbral = 0.20) {
         ext_i <- i
       } else if (p <= close[ext_i] * (1 - umbral)) {
         piv_idx <- c(piv_idx, ext_i); piv_type <- c(piv_type, "max")
+        conf_idx <- c(conf_idx, i)
         trend <- -1L; ext_i <- i
       }
     } else {
@@ -242,6 +262,7 @@ ext_zigzag <- function(dates, close, umbral = 0.20) {
         ext_i <- i
       } else if (p >= close[ext_i] * (1 + umbral)) {
         piv_idx <- c(piv_idx, ext_i); piv_type <- c(piv_type, "min")
+        conf_idx <- c(conf_idx, i)
         trend <- 1L; ext_i <- i
       }
     }
@@ -258,9 +279,33 @@ ext_zigzag <- function(dates, close, umbral = 0.20) {
     price = close[piv_idx],
     type = piv_type,
     confirmed = c(rep(TRUE, length(piv_idx) - 1L), FALSE),
+    confirm_idx = c(conf_idx, NA_integer_),
+    confirm_date = dates[c(conf_idx, NA_integer_)],
+    confirm_price = close[c(conf_idx, NA_integer_)],
     stringsAsFactors = FALSE
   )
   out$ret <- c(NA_real_, out$price[-1] / out$price[-nrow(out)] - 1)
+  out
+}
+
+# Evalúa el tramo que terminó en el pivote con cuantiles de tramos locales
+# ya completados cuando se conoció el giro. El primer pivote no tiene tramo.
+ext_local_signals <- function(piv, q_sel, min_tramos, indices = NULL) {
+  if (is.null(piv)) return(NULL)
+  if (is.null(indices)) indices <- which(piv$confirmed)
+  if (!length(indices)) return(NULL)
+  level <- vapply(indices, function(i) {
+    prior <- piv$confirmed & piv$type == piv$type[i] &
+      piv$confirm_idx < piv$confirm_idx[i] & is.finite(piv$ret)
+    sample <- piv$ret[which(prior)]
+    if (length(sample) < min_tramos || !is.finite(piv$ret[i])) return(NA_real_)
+    prob <- if (piv$type[i] == "min") 1 - q_sel / 100 else q_sel / 100
+    stats::quantile(sample, probs = prob, names = FALSE, type = 7)
+  }, numeric(1))
+  out <- piv[indices, c("type", "date", "price", "confirm_date", "confirm_price", "ret")]
+  out$quantile <- level
+  out$qualified <- ifelse(out$type == "min", out$ret <= level, out$ret >= level)
+  out$reversal <- out$confirm_price / out$price - 1
   out
 }
 
@@ -380,18 +425,31 @@ ext_screen_row <- function(ticker, res, q_sel = 90, modo = c("min", "max")) {
 #                 (subida desde el último mínimo mayor que la mayoría de sus subidas)
 # ---------------------------------------------------------
 ext_run_screener <- function(tickers, umbral = 0.20, q_sel = 90, min_caidas = 5,
-                             max_age_hours = 12, progress_cb = NULL, modo = c("min", "max")) {
+                             max_age_hours = 12, progress_cb = NULL, modo = c("min", "max"),
+                             local_reversal = EXT_LOCAL_REVERSAL) {
   modo <- match.arg(modo)
   tickers <- unique(toupper(trimws(tickers)))
   tickers <- tickers[nzchar(tickers)]
   rows <- vector("list", length(tickers))
+  recent <- vector("list", length(tickers))
   details <- list()
+  local <- list()
   fallidos <- character(0)
 
   for (k in seq_along(tickers)) {
     tk <- tickers[k]
     if (is.function(progress_cb)) try(progress_cb(k, length(tickers), tk), silent = TRUE)
     px <- tryCatch(ext_get_prices(tk, max_age_hours = max_age_hours), error = function(e) NULL)
+    lp <- if (!is.null(px)) ext_zigzag(px$date, px$close, local_reversal)
+    if (!is.null(lp)) {
+      local[[tk]] <- list(pivots = lp)
+      i <- which(lp$confirmed & lp$type == modo & lp$confirm_idx > nrow(px) - EXT_RECENT_SESSIONS)
+      signal <- ext_local_signals(lp, q_sel, min_caidas, tail(i, 1))
+      if (!is.null(signal)) {
+        recent[[k]] <- data.frame(Ticker = tk, signal, date_now = tail(px$date, 1),
+          sessions_since = nrow(px) - lp$confirm_idx[tail(i, 1)])
+      }
+    }
     res <- tryCatch(ext_compute(px, umbral = umbral), error = function(e) NULL)
     if (is.null(res)) {
       fallidos <- c(fallidos, tk)
@@ -420,8 +478,11 @@ ext_run_screener <- function(tickers, umbral = 0.20, q_sel = 90, min_caidas = 5,
     candidatos = candidatos,
     todos = ordenar(todos),
     details = details,
+    local = local,
+    recent = do.call(rbind, recent),
     fallidos = fallidos,
-    params = list(umbral = umbral, q_sel = q_sel, min_caidas = min_caidas, modo = modo),
+    params = list(umbral = umbral, q_sel = q_sel, min_caidas = min_caidas, modo = modo,
+      local_reversal = local_reversal),
     run_at = Sys.time()
   )
 }
